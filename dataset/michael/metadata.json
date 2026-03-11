@@ -1,0 +1,15 @@
+{
+  "employee_id": "EMP001",
+  "name": "Michael",
+  "role": "Software Engineer",
+  "department": "AI & Machine Vision",
+  "employment_status": "active",
+  "leave_status": "none",
+  "images": [
+    "images/001.jpg",
+    "images/002.jpg",
+    "images/003.jpg"
+  ],
+  "notes": "Replace the image placeholders with real photos of Michael. Filenames above are example names.",
+  "num_images": 3
+}

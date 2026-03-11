@@ -1,0 +1,15 @@
+{
+  "employee_id": "EMP002",
+  "name": "Witness",
+  "role": "Data Analyst",
+  "department": "AI & Machine Vision",
+  "employment_status": "Active",
+  "leave_status": "none",
+  "images": [
+    "images/001.jpg",
+    "images/002.jpg",
+    "images/003.jpg"
+  ],
+  "notes": "Replace the image placeholders with real photos of Witness. Filenames above are example names.",
+  "num_images": 3
+}

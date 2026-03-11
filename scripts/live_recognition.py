@@ -1,0 +1,93 @@
+"""Simple webcam live recognizer using facenet-pytorch for detection + embedding.
+
+Logs attendance to MongoDB when a known face is detected.
+"""
+import argparse
+import cv2
+from facenet_pytorch import MTCNN, InceptionResnetV1
+from pymongo import MongoClient
+import numpy as np
+import time
+
+
+def live(mongo_uri, mongo_db, threshold=0.6):
+    mtcnn = MTCNN(keep_all=True, image_size=160)
+    resnet = InceptionResnetV1(pretrained='vggface2').eval()
+    client = MongoClient(mongo_uri)
+    db = client[mongo_db]
+    emp_col = db['employees']
+    att_col = db['attendance']
+
+    # load known embeddings into memory
+    known = {}
+    employee_names = {}
+    for d in emp_col.find({}):
+        if d.get('embedding'):
+            known[d['employee_id']] = np.array(d['embedding'], dtype=np.float32)
+            employee_names[d['employee_id']] = d.get('name', 'Unknown')
+
+    cap = cv2.VideoCapture(0)
+    if not cap.isOpened():
+        print('Cannot open webcam')
+        return
+
+    last_logged = {}
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        img = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        # facenet-pytorch expects PIL images; convert via cv2
+        from PIL import Image
+        pil = Image.fromarray(img)
+        boxes, _ = mtcnn.detect(pil)
+        if boxes is not None:
+            faces = []
+            for box in boxes:
+                face = pil.crop((int(box[0]), int(box[1]), int(box[2]), int(box[3]))).resize((160,160))
+                faces.append(np.asarray(face))
+            for face in faces:
+                arr = (face.astype('float32') / 127.5) - 1.0
+                import torch
+                x = torch.from_numpy(arr.transpose(2,0,1)).unsqueeze(0)
+                with torch.no_grad():
+                    emb = resnet(x).cpu().numpy().reshape(-1)
+                emb = emb / (np.linalg.norm(emb) + 1e-10)
+                # match
+                best_id = None
+                best_dist = float('inf')
+                for eid, db_emb in known.items():
+                    d = float(np.linalg.norm(emb - db_emb))
+                    if d < best_dist:
+                        best_dist = d
+                        best_id = eid
+                if best_dist <= threshold:
+                    now = time.time()
+                    # throttle logging per person to once per 30s
+                    if now - last_logged.get(best_id, 0) > 30:
+                        emp_name = employee_names.get(best_id, 'Unknown')
+                        att_col.insert_one({
+                            'employee_id': best_id,
+                            'employee_name': emp_name,
+                            'timestamp': __import__('datetime').datetime.utcnow(),
+                            'confidence': float(1.0 - best_dist),
+                            'distance': float(best_dist)
+                        })
+                        last_logged[best_id] = now
+                        print(f'✓ Logged attendance: {emp_name} ({best_id}) - Distance: {best_dist:.3f}')
+
+        cv2.imshow('Live', frame)
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--mongo-uri', default='mongodb://localhost:27017')
+    parser.add_argument('--mongo-db', default='face_attendance')
+    parser.add_argument('--threshold', type=float, default=0.6)
+    args = parser.parse_args()
+    live(args.mongo_uri, args.mongo_db, args.threshold)

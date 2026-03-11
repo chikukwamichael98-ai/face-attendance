@@ -1,0 +1,68 @@
+from fastapi import APIRouter, File, UploadFile, HTTPException
+import numpy as np
+import torch
+from app.db import employees_collection, attendance_collection
+from io import BytesIO
+from PIL import Image
+from facenet_pytorch import InceptionResnetV1, MTCNN
+from datetime import datetime
+
+router = APIRouter(prefix="/recognize", tags=["recognize"])
+
+# lightweight in-process detector/recognizer for small deployments
+_mtcnn = MTCNN(keep_all=True)
+_resnet = InceptionResnetV1(pretrained='vggface2').eval()
+
+
+def _get_embeddings_from_image_bytes(data: bytes):
+    img = Image.open(BytesIO(data)).convert('RGB')
+    boxes, _ = _mtcnn.detect(img)
+    if boxes is None:
+        return []
+    faces = []
+    for box in boxes:
+        face = img.crop((int(box[0]), int(box[1]), int(box[2]), int(box[3]))).resize((160,160))
+        faces.append(np.asarray(face))
+    # normalize
+    embeddings = []
+    for face in faces:
+        arr = (face.astype('float32') / 127.5) - 1.0
+        x = torch.from_numpy(arr.transpose(2,0,1)).unsqueeze(0)
+        with torch.no_grad():
+            emb = _resnet(x).cpu().numpy().reshape(-1)
+        embeddings.append(emb / (np.linalg.norm(emb) + 1e-10))
+    return embeddings
+
+
+@router.post("/image")
+async def recognize_image(file: UploadFile = File(...), threshold: float = 0.6):
+    data = await file.read()
+    embeddings = _get_embeddings_from_image_bytes(data)
+    if len(embeddings) == 0:
+        raise HTTPException(status_code=404, detail='No faces detected')
+    # load known embeddings
+    col = employees_collection()
+    cursor = col.find({}, {"embedding": 1, "name": 1})
+    known = {}
+    async for d in cursor:
+        if d.get('embedding'):
+            known[d['_id']] = np.array(d['embedding'], dtype=np.float32)
+
+    results = []
+    for emb in embeddings:
+        best_id = None
+        best_dist = float('inf')
+        for eid, db_emb in known.items():
+            d = float(np.linalg.norm(emb - db_emb))
+            if d < best_dist:
+                best_dist = d
+                best_id = eid
+        if best_dist <= threshold:
+            doc = await col.find_one({"_id": best_id}, {"name": 1})
+            name = doc.get('name') if doc else best_id
+            # log attendance
+            await attendance_collection().insert_one({"employee_id": best_id, "employee_name": name, "timestamp": datetime.utcnow(), "confidence": float(1.0 - best_dist)})
+            results.append({"employee_id": best_id, "name": name, "distance": best_dist})
+        else:
+            results.append({"employee_id": None, "name": "Unknown", "distance": best_dist})
+    return {"faces": results}
