@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # 👤 Face Recognition Attendance System
 
 A real-time face recognition attendance system using FaceNet, FastAPI, and MongoDB with support for multiple camera sources (laptop, USB webcams, CCTV/IP cameras).
@@ -89,22 +90,12 @@ python scripts/create_employees_collection.py
 
 ## 🖥️ API Server
 
-### Start Server
 ```bash
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 ### API Documentation
 Access interactive docs at: `http://localhost:8000/docs`
-
-## 📡 API Endpoints
-
-### **Employees**
-```bash
-GET    /employees/          # List all employees
-GET    /employees/{emp_id}  # Get employee details
-POST   /employees/          # Create new employee
-PUT    /employees/{emp_id}  # Update employee
 DELETE /employees/{emp_id}  # Delete employee
 ```
 
@@ -115,10 +106,6 @@ GET    /attendance/recent   # Get recent records
 ```
 
 ### **Multi-Camera**
-```bash
-GET    /live/status         # System status
-POST   /live/add            # Add camera
-DELETE /live/remove/{id}    # Remove camera
 GET    /live/list           # List all cameras
 GET    /live/recognize/{id} # Recognize from camera
 ```
@@ -169,22 +156,12 @@ python scripts/test_multi_camera.py
 python scripts/live_recognition.py \
   --mongo-uri mongodb://localhost:27017 \
   --mongo-db face_attendance \
-  --threshold 0.7
 ```
 
 ## 📊 Database Schema
 
 ### Employees Collection
 ```json
-{
-  "employee_id": "EMP001",
-  "name": "John Doe",
-  "role": "Software Engineer",
-  "department": "AI & Machine Vision",
-  "phone": "+1234567890",
-  "email": "john@company.com",
-  "shift_start": "09:00",
-  "shift_end": "17:00",
   "employment_status": "active",
   "leave_status": "none",
   "embedding": [512 floats],
@@ -195,10 +172,6 @@ python scripts/live_recognition.py \
 }
 ```
 
-### Attendance Collection
-```json
-{
-  "employee_id": "EMP001",
   "name": "John Doe",
   "department": "Engineering",
   "timestamp": "2025-12-15T09:05:30",
@@ -303,3 +276,6 @@ For issues and questions, please open an issue on GitHub.
 ---
 
 **Built with ❤️ using Python, PyTorch, FastAPI, and MongoDB**
+=======
+# face-attendance
+>>>>>>> c2ac12ae3fa4dae254b6d1f21f5705f14c5afacf
