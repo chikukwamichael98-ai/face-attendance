@@ -1,7 +1,7 @@
 
 import os
 import logging
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException
 from datetime import datetime
 from app.db import attendance_collection, employees_collection
 from app.notifications import notify_late
@@ -9,6 +9,8 @@ from app.models import AttendanceLogIn
 
 # Config
 LATE_GRACE_MINUTES = int(os.environ.get('LATE_GRACE_MINUTES', '10'))
+# minimum seconds between duplicate toggles (to avoid double check-ins from repeated recognition)
+DUPLICATE_INTERVAL_SECONDS = int(os.environ.get('DUPLICATE_INTERVAL_SECONDS', '30'))
 logger = logging.getLogger(__name__)
 
 # Router (must be first)
@@ -23,6 +25,12 @@ async def login_attendance(
 ):
     col = attendance_collection()
     rec_ts = datetime.utcnow()
+
+    # Prevent duplicate check-in if last record is already a check-in
+    last = await col.find_one({"employee_id": employee_id}, sort=[("timestamp", -1)])
+    if last and last.get("status") == "check-in":
+        raise HTTPException(status_code=400, detail=f"Employee {employee_id} already checked in at {getattr(last.get('timestamp'), 'isoformat', lambda: str(last.get('timestamp')))()}")
+
     rec = {
         "employee_id": employee_id,
         "employee_name": employee_name or "Unknown",
@@ -46,6 +54,12 @@ async def logout_attendance(
 ):
     col = attendance_collection()
     rec_ts = datetime.utcnow()
+
+    # Only allow check-out if last record was a check-in
+    last = await col.find_one({"employee_id": employee_id}, sort=[("timestamp", -1)])
+    if not last or last.get("status") != "check-in":
+        raise HTTPException(status_code=400, detail=f"No active check-in found for employee {employee_id}")
+
     rec = {
         "employee_id": employee_id,
         "employee_name": employee_name or "Unknown",
@@ -65,10 +79,27 @@ async def logout_attendance(
 async def log_attendance(record: AttendanceLogIn):
     col = attendance_collection()
     rec_ts = datetime.utcnow()
+    # Determine whether this should be a check-in or check-out based on last status
+    last = await col.find_one({"employee_id": record.employee_id}, sort=[("timestamp", -1)])
+    if last:
+        last_ts = last.get("timestamp")
+    else:
+        last_ts = None
+
+    # Default to check-in unless last was check-in (then toggle to check-out)
+    if last and last.get("status") == "check-in":
+        # prevent rapid duplicates
+        if last_ts and (rec_ts - last_ts).total_seconds() < DUPLICATE_INTERVAL_SECONDS:
+            raise HTTPException(status_code=400, detail="Duplicate attendance event detected")
+        status = "check-out"
+    else:
+        status = "check-in"
+
     rec = {
         "employee_id": record.employee_id,
         "employee_name": record.employee_name or "Unknown",
         "timestamp": rec_ts,
+        "status": status,
         "confidence": 1.0,
         "notes": record.notes or ""
     }
@@ -99,5 +130,11 @@ async def recent(limit: int = 50):
     out = []
     async for d in cursor:
         d["_id"] = str(d["_id"])
+        # normalize timestamp for API consumers
+        ts = d.get("timestamp")
+        if hasattr(ts, 'isoformat'):
+            d["timestamp"] = ts.isoformat()
+        else:
+            d["timestamp"] = str(ts)
         out.append(d)
     return out

@@ -17,14 +17,35 @@ def live(mongo_uri, mongo_db, threshold=0.6):
     db = client[mongo_db]
     emp_col = db['employees']
     att_col = db['attendance']
+    print(f"DEBUG: using MongoDB collection '{emp_col.name}' in database '{mongo_db}'")
+    print("DEBUG: loading embeddings with query: emp_col.find({})")
 
-    # load known embeddings into memory
+    # load known embeddings into memory from MongoDB employees collection
     known = {}
     employee_names = {}
     for d in emp_col.find({}):
-        if d.get('embedding'):
-            known[d['employee_id']] = np.array(d['embedding'], dtype=np.float32)
-            employee_names[d['employee_id']] = d.get('name', 'Unknown')
+        if 'embedding' not in d:
+            continue
+
+        eid = d.get('employee_id')
+        name = d.get('name')
+        if eid is None or name is None:
+            print(f"DEBUG: skipping invalid employee doc: {d}")
+            continue
+
+        emb = np.array(d['embedding'], dtype=np.float32)
+        if emb.ndim != 1 or emb.size != 512:
+            print(
+                f"DEBUG: skipping invalid embedding for employee_id={eid}: shape={emb.shape}"
+            )
+            continue
+
+        emb = emb / (np.linalg.norm(emb) + 1e-10)
+        known[eid] = emb
+        employee_names[eid] = name
+        print(
+            f"DEBUG: loaded employee_id={eid} name={employee_names[eid]} emb_len={len(emb)}"
+        )
 
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():

@@ -1,8 +1,8 @@
-from fastapi import APIRouter, HTTPException
-from typing import List, Dict, Any
-from app.db import employees_collection
+from fastapi import APIRouter, HTTPException, Query
+from typing import List, Dict, Any, Optional
+from app.db import employees_collection, attendance_collection
 from app.models import Employee, EmployeeCreate, EmployeeUpdate
-from datetime import datetime
+from datetime import datetime, timedelta
 
 router = APIRouter(prefix="/employees", tags=["employees"])
 
@@ -28,6 +28,136 @@ async def get_employee(emp_id: str):
         raise HTTPException(status_code=404, detail="Employee not found")
     doc["_id"] = str(doc["_id"])
     return doc
+
+
+@router.get("/profile/{emp_id}")
+async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365)) -> Dict[str, Any]:
+    """
+    Get detailed employee profile including attendance summary and statistics.
+    """
+    col = employees_collection()
+    att_col = attendance_collection()
+    
+    # Get employee info
+    employee = await col.find_one({"employee_id": emp_id})
+    if not employee:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    
+    employee["_id"] = str(employee["_id"])
+    
+    # Calculate attendance statistics for the specified period
+    now = datetime.utcnow()
+    start_date = now - timedelta(days=days)
+    
+    # Count check-ins
+    checkin_count = await att_col.count_documents({
+        "employee_id": emp_id,
+        "status": "check-in",
+        "timestamp": {"$gte": start_date}
+    })
+    
+    # Count check-outs
+    checkout_count = await att_col.count_documents({
+        "employee_id": emp_id,
+        "status": "check-out",
+        "timestamp": {"$gte": start_date}
+    })
+    
+    # Get unique days with attendance
+    days_present_pipeline = [
+        {"$match": {
+            "employee_id": emp_id,
+            "status": "check-in",
+            "timestamp": {"$gte": start_date}
+        }},
+        {"$group": {
+            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}}
+        }},
+        {"$count": "count"}
+    ]
+    days_present_result = await att_col.aggregate(days_present_pipeline).to_list(1)
+    days_present = days_present_result[0]["count"] if days_present_result else 0
+    
+    # Get average attendance duration
+    avg_duration_pipeline = [
+        {"$match": {
+            "employee_id": emp_id,
+            "timestamp": {"$gte": start_date}
+        }},
+        {"$group": {
+            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
+            "checkins": {"$push": {"time": "$timestamp", "status": "$status"}},
+            "count": {"$sum": 1}
+        }},
+        {"$limit": 10}  # Get last 10 days
+    ]
+    
+    # Recent attendance
+    recent_attendance = []
+    recent_cursor = att_col.find({
+        "employee_id": emp_id
+    }).sort("timestamp", -1).limit(20)
+    
+    async for record in recent_cursor:
+        record["_id"] = str(record["_id"])
+        record["timestamp"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
+        recent_attendance.append(record)
+    
+    # Get today's attendance
+    today_start = datetime(now.year, now.month, now.day, 0, 0, 0)
+    today_end = datetime(now.year, now.month, now.day, 23, 59, 59)
+    
+    today_checkin = await att_col.find_one({
+        "employee_id": emp_id,
+        "status": "check-in",
+        "timestamp": {"$gte": today_start, "$lte": today_end}
+    }, sort=[("timestamp", 1)])
+    
+    today_checkout = await att_col.find_one({
+        "employee_id": emp_id,
+        "status": "check-out",
+        "timestamp": {"$gte": today_start, "$lte": today_end}
+    }, sort=[("timestamp", -1)])
+    
+    today_status = "absent"
+    if today_checkin:
+        today_status = "present"
+        if today_checkout:
+            today_status = "checked_out"
+    
+    return {
+        "status": "success",
+        "data": {
+            "profile": {
+                "_id": employee["_id"],
+                "employee_id": employee.get("employee_id"),
+                "name": employee.get("name"),
+                "role": employee.get("role"),
+                "department": employee.get("department"),
+                "email": employee.get("email"),
+                "phone": employee.get("phone"),
+                "employment_status": employee.get("employment_status"),
+                "leave_status": employee.get("leave_status"),
+                "shift_start": employee.get("shift_start"),
+                "shift_end": employee.get("shift_end"),
+                "created_at": employee.get("created_at"),
+                "updated_at": employee.get("updated_at")
+            },
+            "attendance_summary": {
+                "period_days": days,
+                "days_present": days_present,
+                "check_ins": checkin_count,
+                "check_outs": checkout_count,
+                "attendance_percentage": round((days_present / days * 100) if days > 0 else 0, 2)
+            },
+            "today": {
+                "status": today_status,
+                "check_in_time": today_checkin["timestamp"].isoformat() if today_checkin and hasattr(today_checkin["timestamp"], "isoformat") else (str(today_checkin["timestamp"]) if today_checkin else None),
+                "check_out_time": today_checkout["timestamp"].isoformat() if today_checkout and hasattr(today_checkout["timestamp"], "isoformat") else (str(today_checkout["timestamp"]) if today_checkout else None)
+            },
+            "recent_attendance": recent_attendance
+        }
+    }
 
 
 @router.post("/", status_code=201)
@@ -115,3 +245,4 @@ async def delete_employee(emp_id: str):
         "employee_id": emp_id,
         "deleted_count": result.deleted_count
     }
+

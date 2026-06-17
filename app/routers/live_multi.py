@@ -131,7 +131,7 @@ async def recognize_from_camera(camera_id: str):
         return {"camera": camera_id, "recognized": []}
 
     recognized = []
-    now = datetime.now()
+    now = datetime.utcnow()
 
     for box, prob in zip(boxes, probs):
         if prob < 0.9:  # Skip low confidence detections
@@ -193,7 +193,7 @@ async def recognize_from_camera(camera_id: str):
             # Log attendance
             attendance_col.insert_one({
                 "employee_id": emp_id,
-                "name": employee.get("name"),
+                "employee_name": employee.get("name"),
                 "department": employee.get("department"),
                 "timestamp": now,
                 "camera_id": camera_id,

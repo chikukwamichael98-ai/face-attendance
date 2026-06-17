@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.routers import employees, attendance, embeddings, recognize
 from app.routers import live_multi, camera_health
+from app.routers import dashboard, attendance_history, unknown_faces, reports, settings
 
 
 
@@ -33,10 +34,13 @@ app.include_router(employees.router)
 app.include_router(attendance.router)
 app.include_router(embeddings.router)
 app.include_router(recognize.router)
-
-
 app.include_router(live_multi.router)
 app.include_router(camera_health.router)
+app.include_router(dashboard.router)
+app.include_router(attendance_history.router)
+app.include_router(unknown_faces.router)
+app.include_router(reports.router)
+app.include_router(settings.router)
 
 
 @app.get("/")

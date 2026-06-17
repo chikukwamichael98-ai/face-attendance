@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from datetime import datetime
 
 
@@ -99,3 +99,88 @@ class CameraAlert(BaseModel):
     message: str
     timestamp: datetime
     consecutive_failures: int
+
+
+# Unknown Face / Face Rejection Models
+class FaceRejection(BaseModel):
+    employee_id: Optional[str] = None
+    timestamp: datetime
+    confidence: float
+    image_path: Optional[str] = None
+    notes: Optional[str] = None
+    marked_as_processed: bool = False
+
+
+class FaceRejectionUpdate(BaseModel):
+    notes: Optional[str] = None
+    marked_as_processed: Optional[bool] = None
+
+
+# Attendance History Models
+class AttendanceHistoryQuery(BaseModel):
+    employee_id: Optional[str] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    status: Optional[str] = None  # "check-in", "check-out"
+    limit: int = 100
+    skip: int = 0
+
+
+# Analytics Models
+class DailyStats(BaseModel):
+    date: str
+    present: int
+    absent: int
+    late: int
+    on_time: int
+    total_employees: int
+
+
+class AttendanceAnalytics(BaseModel):
+    total_employees: int
+    present_today: int
+    absent_today: int
+    on_leave_today: int
+    late_today: int
+    on_time_today: int
+    attendance_percentage: float
+    weekly_present: int
+    weekly_absent: int
+    monthly_present: int
+    monthly_absent: int
+    monthly_attendance_percentage: float
+
+
+# System Settings Models
+class SystemSettings(BaseModel):
+    key: str
+    value: Any
+    description: Optional[str] = None
+    data_type: str = "string"  # string, number, boolean, json
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+
+class SystemSettingsUpdate(BaseModel):
+    value: Any
+    description: Optional[str] = None
+
+
+# Audit Log Models
+class AuditLog(BaseModel):
+    action: str  # create, update, delete, login, logout, unknown_face, etc.
+    entity_type: str  # employee, attendance, settings, etc.
+    entity_id: Optional[str] = None
+    user_id: Optional[str] = None
+    changes: Optional[dict] = None
+    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    ip_address: Optional[str] = None
+    details: Optional[str] = None
+
+
+# Dashboard Models
+class DashboardStats(BaseModel):
+    summary: Dict[str, Any]
+    today_attendance: Dict[str, Any]
+    recent_activity: List[Dict[str, Any]]
+    alerts: List[Dict[str, Any]]
+    employee_stats: Dict[str, Any]

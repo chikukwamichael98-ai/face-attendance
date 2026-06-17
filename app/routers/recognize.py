@@ -6,6 +6,10 @@ from io import BytesIO
 from PIL import Image
 from facenet_pytorch import InceptionResnetV1, MTCNN
 from datetime import datetime
+import os
+
+# duplicate prevention interval
+DUPLICATE_INTERVAL_SECONDS = int(os.environ.get('DUPLICATE_INTERVAL_SECONDS', '30'))
 
 router = APIRouter(prefix="/recognize", tags=["recognize"])
 
@@ -40,13 +44,15 @@ async def recognize_image(file: UploadFile = File(...), threshold: float = 0.6):
     embeddings = _get_embeddings_from_image_bytes(data)
     if len(embeddings) == 0:
         raise HTTPException(status_code=404, detail='No faces detected')
-    # load known embeddings
+    # load known embeddings keyed by `employee_id`
     col = employees_collection()
-    cursor = col.find({}, {"embedding": 1, "name": 1})
+    cursor = col.find({}, {"embedding": 1, "name": 1, "employee_id": 1})
     known = {}
     async for d in cursor:
         if d.get('embedding'):
-            known[d['_id']] = np.array(d['embedding'], dtype=np.float32)
+            key = d.get('employee_id') or str(d.get('_id'))
+            known[key] = np.array(d['embedding'], dtype=np.float32)
+            print(f"DEBUG: loaded employee_id={key} name={d.get('name')} emb_len={len(d['embedding'])}")
 
     results = []
     for emb in embeddings:
@@ -58,10 +64,24 @@ async def recognize_image(file: UploadFile = File(...), threshold: float = 0.6):
                 best_dist = d
                 best_id = eid
         if best_dist <= threshold:
-            doc = await col.find_one({"_id": best_id}, {"name": 1})
+            print(f"DEBUG: matched employee_id={best_id} best_dist={best_dist:.6f} threshold={threshold}")
+            doc = await col.find_one({"employee_id": best_id}, {"name": 1})
             name = doc.get('name') if doc else best_id
-            # log attendance
-            await attendance_collection().insert_one({"employee_id": best_id, "employee_name": name, "timestamp": datetime.utcnow(), "confidence": float(1.0 - best_dist)})
+            # determine status (toggle) and prevent duplicates
+            att_col = attendance_collection()
+            rec_ts = datetime.utcnow()
+            last = await att_col.find_one({"employee_id": best_id}, sort=[("timestamp", -1)])
+            if last and last.get("status") == "check-in":
+                last_ts = last.get("timestamp")
+                if last_ts and (rec_ts - last_ts).total_seconds() < DUPLICATE_INTERVAL_SECONDS:
+                    # skip duplicate
+                    results.append({"employee_id": best_id, "name": name, "distance": best_dist})
+                    continue
+                status = "check-out"
+            else:
+                status = "check-in"
+
+            await att_col.insert_one({"employee_id": best_id, "employee_name": name, "timestamp": rec_ts, "status": status, "confidence": float(1.0 - best_dist)})
             results.append({"employee_id": best_id, "name": name, "distance": best_dist})
         else:
             results.append({"employee_id": None, "name": "Unknown", "distance": best_dist})
