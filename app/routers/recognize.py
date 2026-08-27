@@ -1,12 +1,14 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
 import numpy as np
 import torch
-from app.db import employees_collection, attendance_collection
+from app.db import employees_collection
 from io import BytesIO
 from PIL import Image
 from facenet_pytorch import InceptionResnetV1, MTCNN
 from datetime import datetime
 import os
+
+from app.services.attendance_service import record_attendance_event
 
 # duplicate prevention interval
 DUPLICATE_INTERVAL_SECONDS = int(os.environ.get('DUPLICATE_INTERVAL_SECONDS', '30'))
@@ -67,21 +69,17 @@ async def recognize_image(file: UploadFile = File(...), threshold: float = 0.6):
             print(f"DEBUG: matched employee_id={best_id} best_dist={best_dist:.6f} threshold={threshold}")
             doc = await col.find_one({"employee_id": best_id}, {"name": 1})
             name = doc.get('name') if doc else best_id
-            # determine status (toggle) and prevent duplicates
-            att_col = attendance_collection()
-            rec_ts = datetime.utcnow()
-            last = await att_col.find_one({"employee_id": best_id}, sort=[("timestamp", -1)])
-            if last and last.get("status") == "check-in":
-                last_ts = last.get("timestamp")
-                if last_ts and (rec_ts - last_ts).total_seconds() < DUPLICATE_INTERVAL_SECONDS:
-                    # skip duplicate
-                    results.append({"employee_id": best_id, "name": name, "distance": best_dist})
-                    continue
-                status = "check-out"
-            else:
-                status = "check-in"
-
-            await att_col.insert_one({"employee_id": best_id, "employee_name": name, "timestamp": rec_ts, "status": status, "confidence": float(1.0 - best_dist)})
+            try:
+                await record_attendance_event(
+                    best_id,
+                    name,
+                    timestamp=datetime.utcnow(),
+                    source="recognize",
+                    notes="image-recognition",
+                    duplicate_interval_seconds=DUPLICATE_INTERVAL_SECONDS,
+                )
+            except Exception:
+                pass
             results.append({"employee_id": best_id, "name": name, "distance": best_dist})
         else:
             results.append({"employee_id": None, "name": "Unknown", "distance": best_dist})

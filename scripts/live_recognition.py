@@ -8,6 +8,53 @@ from facenet_pytorch import MTCNN, InceptionResnetV1
 from pymongo import MongoClient
 import numpy as np
 import time
+from datetime import datetime
+
+def update_daily_attendance(att_col, emp_id, emp_name, distance):
+    print("DEBUG ATTENDANCE FUNCTION CALLED")
+    print("COLLECTION:", att_col.name)
+    print("DATABASE:", att_col.database.name)
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    now = datetime.utcnow()
+
+    attendance = att_col.find_one({
+        "employee_id": emp_id,
+        "date": today
+    })
+
+    if attendance is None:
+        att_col.insert_one({
+            "employee_id": emp_id,
+            "employee_name": emp_name,
+            "date": today,
+            "check_in": now,
+            "check_out": None,
+            "status": "present",
+            "confidence": float(1.0 - distance),
+            "distance": float(distance)
+        })
+
+        print(f"✓ CHECK-IN: {emp_name}")
+        return
+
+    if attendance.get("check_out") is None:
+        att_col.update_one(
+            {
+                "employee_id": emp_id,
+                "date": today
+            },
+            {
+                "$set": {
+                    "check_out": now,
+                    "status": "checked_out"
+                }
+            }
+        )
+
+        print(f"✓ CHECK-OUT: {emp_name}")
+        return
+
+    print(f"{emp_name} already completed attendance today.")
 
 
 def live(mongo_uri, mongo_db, threshold=0.6):
@@ -87,15 +134,16 @@ def live(mongo_uri, mongo_db, threshold=0.6):
                     # throttle logging per person to once per 30s
                     if now - last_logged.get(best_id, 0) > 30:
                         emp_name = employee_names.get(best_id, 'Unknown')
-                        att_col.insert_one({
-                            'employee_id': best_id,
-                            'employee_name': emp_name,
-                            'timestamp': __import__('datetime').datetime.utcnow(),
-                            'confidence': float(1.0 - best_dist),
-                            'distance': float(best_dist)
-                        })
-                        last_logged[best_id] = now
-                        print(f'✓ Logged attendance: {emp_name} ({best_id}) - Distance: {best_dist:.3f}')
+                        update_daily_attendance(
+                           att_col,
+                           best_id,
+                           emp_name,
+                           best_dist
+                   )
+
+                    last_logged[best_id] = now
+
+                    print(f"{emp_name} recognized - Distance: {best_dist:.3f}")
 
         cv2.imshow('Live', frame)
         if cv2.waitKey(1) & 0xFF == ord('q'):

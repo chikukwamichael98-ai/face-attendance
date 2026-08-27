@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.routers import employees, attendance, embeddings, recognize
 from app.routers import live_multi, camera_health
 from app.routers import dashboard, attendance_history, unknown_faces, reports, settings
+from app.db import archive_legacy_attendance_records, ensure_attendance_indexes
 
 
 
@@ -41,6 +42,12 @@ app.include_router(attendance_history.router)
 app.include_router(unknown_faces.router)
 app.include_router(reports.router)
 app.include_router(settings.router)
+
+
+@app.on_event("startup")
+async def startup_event():
+    await ensure_attendance_indexes()
+    await archive_legacy_attendance_records()
 
 
 @app.get("/")

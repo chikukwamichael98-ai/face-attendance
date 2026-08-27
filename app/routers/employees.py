@@ -22,11 +22,49 @@ async def list_employees() -> List[Dict[str, Any]]:
 @router.get("/{emp_id}")
 async def get_employee(emp_id: str):
     """Get employee by employee_id."""
-    col = employees_collection()
-    doc = await col.find_one({"employee_id": emp_id})
+
+    emp_col = employees_collection()
+    att_col = attendance_collection()
+
+    doc = await emp_col.find_one({"employee_id": emp_id})
+
     if not doc:
         raise HTTPException(status_code=404, detail="Employee not found")
+
+    now = datetime.utcnow()
+    today_start = datetime(now.year, now.month, now.day)
+    today_end = today_start + timedelta(days=1)
+
+    attendance = await att_col.find_one({
+        "employee_id": emp_id,
+        "check_in": {"$gte": today_start, "$lt": today_end}
+    })
+
+
+    hours_worked = "--"
+
+    if attendance:
+
+        check_in = attendance.get("check_in")
+        check_out = attendance.get("check_out")
+
+        if check_in:
+
+            end_time = check_out if check_out else datetime.utcnow()
+
+            duration = end_time - check_in
+
+            total_seconds = int(duration.total_seconds())
+
+            hours = total_seconds // 3600
+            minutes = (total_seconds % 3600) // 60
+
+            hours_worked = f"{hours}h {minutes}m"
+
+    doc["hours_worked"] = hours_worked
+
     doc["_id"] = str(doc["_id"])
+
     return doc
 
 
@@ -52,26 +90,23 @@ async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365))
     # Count check-ins
     checkin_count = await att_col.count_documents({
         "employee_id": emp_id,
-        "status": "check-in",
-        "timestamp": {"$gte": start_date}
+        "check_in": {"$gte": start_date}
     })
     
     # Count check-outs
     checkout_count = await att_col.count_documents({
         "employee_id": emp_id,
-        "status": "check-out",
-        "timestamp": {"$gte": start_date}
+        "check_out": {"$gte": start_date}
     })
     
     # Get unique days with attendance
     days_present_pipeline = [
         {"$match": {
             "employee_id": emp_id,
-            "status": "check-in",
-            "timestamp": {"$gte": start_date}
+            "check_in": {"$gte": start_date}
         }},
         {"$group": {
-            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}}
+            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$check_in"}}
         }},
         {"$count": "count"}
     ]
@@ -82,11 +117,11 @@ async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365))
     avg_duration_pipeline = [
         {"$match": {
             "employee_id": emp_id,
-            "timestamp": {"$gte": start_date}
+            "check_in": {"$gte": start_date}
         }},
         {"$group": {
-            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}},
-            "checkins": {"$push": {"time": "$timestamp", "status": "$status"}},
+            "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$check_in"}},
+            "checkins": {"$push": {"time": "$check_in", "status": "$status"}},
             "count": {"$sum": 1}
         }},
         {"$limit": 10}  # Get last 10 days
@@ -96,11 +131,18 @@ async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365))
     recent_attendance = []
     recent_cursor = att_col.find({
         "employee_id": emp_id
-    }).sort("timestamp", -1).limit(20)
+    }).sort("date", -1).limit(20)
     
     async for record in recent_cursor:
         record["_id"] = str(record["_id"])
-        record["timestamp"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
+        if record.get("check_in") and hasattr(record["check_in"], "isoformat"):
+            record["check_in"] = record["check_in"].isoformat()
+        elif record.get("check_in"):
+            record["check_in"] = str(record["check_in"])
+        if record.get("check_out") and hasattr(record["check_out"], "isoformat"):
+            record["check_out"] = record["check_out"].isoformat()
+        elif record.get("check_out"):
+            record["check_out"] = str(record["check_out"])
         recent_attendance.append(record)
     
     # Get today's attendance
@@ -109,15 +151,15 @@ async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365))
     
     today_checkin = await att_col.find_one({
         "employee_id": emp_id,
-        "status": "check-in",
-        "timestamp": {"$gte": today_start, "$lte": today_end}
-    }, sort=[("timestamp", 1)])
+        "date": today_start.date().isoformat(),
+        "check_in": {"$exists": True, "$ne": None}
+    })
     
     today_checkout = await att_col.find_one({
         "employee_id": emp_id,
-        "status": "check-out",
-        "timestamp": {"$gte": today_start, "$lte": today_end}
-    }, sort=[("timestamp", -1)])
+        "date": today_start.date().isoformat(),
+        "check_out": {"$exists": True, "$ne": None}
+    })
     
     today_status = "absent"
     if today_checkin:
@@ -152,8 +194,8 @@ async def get_employee_profile(emp_id: str, days: int = Query(30, ge=1, le=365))
             },
             "today": {
                 "status": today_status,
-                "check_in_time": today_checkin["timestamp"].isoformat() if today_checkin and hasattr(today_checkin["timestamp"], "isoformat") else (str(today_checkin["timestamp"]) if today_checkin else None),
-                "check_out_time": today_checkout["timestamp"].isoformat() if today_checkout and hasattr(today_checkout["timestamp"], "isoformat") else (str(today_checkout["timestamp"]) if today_checkout else None)
+                "check_in_time": today_checkin["check_in"].isoformat() if today_checkin and today_checkin.get("check_in") and hasattr(today_checkin["check_in"], "isoformat") else (str(today_checkin["check_in"]) if today_checkin and today_checkin.get("check_in") else None),
+                "check_out_time": today_checkout["check_out"].isoformat() if today_checkout and today_checkout.get("check_out") and hasattr(today_checkout["check_out"], "isoformat") else (str(today_checkout["check_out"]) if today_checkout and today_checkout.get("check_out") else None)
             },
             "recent_attendance": recent_attendance
         }
@@ -245,4 +287,3 @@ async def delete_employee(emp_id: str):
         "employee_id": emp_id,
         "deleted_count": result.deleted_count
     }
-

@@ -5,6 +5,7 @@ from facenet_pytorch import MTCNN, InceptionResnetV1
 from pymongo import MongoClient
 from datetime import datetime
 from typing import Dict
+from datetime import datetime
 
 print("=" * 60)
 print("LIVE FACE DETECTION & RECOGNITION")
@@ -142,9 +143,12 @@ def log_attendance(emp_id, camera_id="laptop"):
 
     last_recognition[emp_id] = now
 
-    last_record = attendance_col.find_one(
-        {"employee_id": emp_id}, sort=[("timestamp", -1)]
-    )
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+
+    last_record = attendance_col.find_one({
+       "employee_id": emp_id,
+       "date": today
+})
 
     status = (
         "check-in"
@@ -154,18 +158,49 @@ def log_attendance(emp_id, camera_id="laptop"):
 
     emp_data = employees[emp_id]
 
-    attendance_col.insert_one(
-        {
-            "employee_id": emp_id,
-            "employee_name": emp_data["name"],
-            "department": emp_data["department"],
-            "timestamp": now,
-            "camera_id": camera_id,
-            "status": status,
+    today = datetime.utcnow().strftime("%Y-%m-%d")
+    now = datetime.utcnow()
+
+    attendance = attendance_col.find_one({
+    "employee_id": emp_id,
+    "date": today
+})
+
+    if attendance is None:
+
+        attendance_col.insert_one(
+          {
+              "employee_id": emp_id,
+               "employee_name": emp_data["name"],
+               "date": today,
+               "check_in": now,
+               "check_out": None,
+              "status": "present"
         }
     )
 
-    return True, status
+        return True, "present"
+
+
+    elif attendance.get("check_out") is None:
+
+        attendance_col.update_one(
+        {
+            "employee_id": emp_id,
+            "date": today
+        },
+        {
+            "$set": {
+                "check_out": now,
+                "status": "checked_out"
+            }
+        }
+    )
+
+        return True, "checked_out"
+
+ 
+    return True, attendance.get("status")
 
 
 # ==============================

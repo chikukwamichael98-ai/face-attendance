@@ -56,3 +56,4 @@ embeddings*.json
 test_*.jpg
 test_*.png
 output/
+node_modules/

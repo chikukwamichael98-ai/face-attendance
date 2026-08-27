@@ -18,8 +18,8 @@ class EmployeeCreate(BaseModel):
     leave_status: str = "none"
     shift_start: str = "09:00"
     shift_end: str = "17:00"
-    email: str
-    phone: str
+    email: Optional[str] = None
+    phone: Optional[str] = None
     embedding: Optional[List[float]] = None
 
 

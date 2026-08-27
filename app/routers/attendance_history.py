@@ -1,10 +1,133 @@
 from fastapi import APIRouter, HTTPException, Query
-from datetime import datetime, timedelta
-from app.db import attendance_collection, employees_collection
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional
 
-router = APIRouter(prefix="/attendance-history", tags=["attendance-history"])
+from app.db import (
+    attendance_collection,
+    employees_collection,
+)
+from app.services.attendance_service import record_attendance_event
 
+
+router = APIRouter(
+    prefix="/attendance-history",
+    tags=["attendance-history"],
+)
+
+# ============================================================
+# TIMEZONE
+# ============================================================
+
+ZIMBABWE_TZ = ZoneInfo("Africa/Harare")
+
+
+# ============================================================
+# TIMEZONE HELPERS
+# ============================================================
+
+def to_zimbabwe_time(dt: Optional[datetime]) -> Optional[datetime]:
+    """
+    Convert a datetime to Zimbabwe local time.
+
+    MongoDB normally returns BSON datetimes as UTC/naive UTC,
+    depending on the Mongo client configuration.
+    """
+    if dt is None:
+        return None
+
+    if not isinstance(dt, datetime):
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return dt.astimezone(ZIMBABWE_TZ)
+
+
+def to_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """
+    Convert datetime to UTC for MongoDB-compatible comparisons.
+    """
+    if dt is None:
+        return None
+
+    if not isinstance(dt, datetime):
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZIMBABWE_TZ)
+
+    return dt.astimezone(timezone.utc)
+
+
+def serialize_zimbabwe_time(
+    dt: Optional[datetime],
+) -> Optional[str]:
+    """
+    Convert datetime to ISO format using Zimbabwe timezone.
+
+    Example:
+        2026-08-16T11:02:00+02:00
+    """
+    if dt is None:
+        return None
+
+    if not isinstance(dt, datetime):
+        return str(dt)
+
+    return to_zimbabwe_time(dt).isoformat()
+
+
+def parse_date_only(date_string: str):
+    """
+    Parse YYYY-MM-DD into a Python date.
+    """
+    try:
+        return datetime.strptime(
+            date_string,
+            "%Y-%m-%d",
+        ).date()
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid date format. Use YYYY-MM-DD",
+        )
+
+
+def parse_timestamp(timestamp_string: str) -> datetime:
+    """
+    Parse an ISO timestamp.
+
+    If no timezone is supplied, treat it as Zimbabwe time.
+    """
+    try:
+        value = timestamp_string.strip()
+
+        # Support trailing Z
+        value = value.replace("Z", "+00:00")
+
+        dt = datetime.fromisoformat(value)
+
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=ZIMBABWE_TZ)
+
+        return dt.astimezone(ZIMBABWE_TZ)
+
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid timestamp format. "
+                "Use ISO format, e.g. "
+                "2026-08-16T11:02:00+02:00"
+            ),
+        )
+
+
+# ============================================================
+# GET ATTENDANCE HISTORY
+# ============================================================
 
 @router.get("/")
 async def get_attendance_history(
@@ -13,308 +136,1040 @@ async def get_attendance_history(
     end_date: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=1000),
-    skip: int = Query(0, ge=0)
+    skip: int = Query(0, ge=0),
 ) -> Dict[str, Any]:
     """
-    Get filtered attendance history with various filter options.
-    
-    Parameters:
-    - employee_id: Filter by specific employee
-    - start_date: ISO format date (2024-01-01)
-    - end_date: ISO format date (2024-01-31)
-    - status: Filter by status (check-in, check-out)
-    - limit: Number of records to return (max 1000)
-    - skip: Number of records to skip (pagination)
+    Get filtered attendance history.
+
+    Filters:
+    - employee_id
+    - start_date: YYYY-MM-DD
+    - end_date: YYYY-MM-DD
+    - status: present / checked_out
     """
+
     att_col = attendance_collection()
-    
-    # Build filter
-    filters = {}
-    
+
+    filters: Dict[str, Any] = {}
+
+    # --------------------------------------------------------
+    # Employee filter
+    # --------------------------------------------------------
+
     if employee_id:
-        filters["employee_id"] = employee_id
-    
-    if status and status in ["check-in", "check-out"]:
+        filters["employee_id"] = employee_id.strip()
+
+    # --------------------------------------------------------
+    # Status filter
+    # --------------------------------------------------------
+
+    if status:
+        if status not in [
+            "present",
+            "checked_out",
+        ]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Invalid status. "
+                    "Use 'present' or 'checked_out'."
+                ),
+            )
+
         filters["status"] = status
-    
-    # Date range filter
-    if start_date or end_date:
-        date_filter = {}
-        try:
-            if start_date:
-                start = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-                date_filter["$gte"] = start
-            if end_date:
-                end = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-                # If only date provided, set to end of day
-                if "T" not in end_date:
-                    end = end.replace(hour=23, minute=59, second=59)
-                date_filter["$lte"] = end
-            filters["timestamp"] = date_filter
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=f"Invalid date format: {str(e)}")
-    
-    # Get total count
+
+    # --------------------------------------------------------
+    # Date filter
+    #
+    # Attendance documents use:
+    #
+    # "date": "2026-08-16"
+    #
+    # This is a Zimbabwe-local attendance date.
+    # --------------------------------------------------------
+
+    if start_date:
+        parse_date_only(start_date)
+
+    if end_date:
+        parse_date_only(end_date)
+
+    if start_date and end_date:
+
+        if start_date > end_date:
+            raise HTTPException(
+                status_code=400,
+                detail="start_date cannot be after end_date",
+            )
+
+        if start_date == end_date:
+            filters["date"] = start_date
+        else:
+            filters["date"] = {
+                "$gte": start_date,
+                "$lte": end_date,
+            }
+
+    elif start_date:
+
+        filters["date"] = {
+            "$gte": start_date,
+        }
+
+    elif end_date:
+
+        filters["date"] = {
+            "$lte": end_date,
+        }
+
+    # --------------------------------------------------------
+    # Total
+    # --------------------------------------------------------
+
     total = await att_col.count_documents(filters)
-    
-    # Get paginated records
-    cursor = att_col.find(filters).sort("timestamp", -1).skip(skip).limit(limit)
-    records = []
+
+    # --------------------------------------------------------
+    # Records
+    # --------------------------------------------------------
+
+    cursor = (
+        att_col.find(filters)
+        .sort(
+            [
+                ("date", -1),
+                ("check_in", -1),
+            ]
+        )
+        .skip(skip)
+        .limit(limit)
+    )
+
+    records: List[Dict[str, Any]] = []
+
     async for record in cursor:
+
         record["_id"] = str(record["_id"])
-        record["timestamp"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
+
+        # Convert timestamps to Zimbabwe time
+        record["check_in"] = serialize_zimbabwe_time(
+            record.get("check_in")
+        )
+
+        record["check_out"] = serialize_zimbabwe_time(
+            record.get("check_out")
+        )
+
+        # Make sure department exists
+        if "department" not in record:
+            record["department"] = "Unknown"
+
         records.append(record)
-    
+
     return {
         "status": "success",
         "data": {
             "total": total,
             "skip": skip,
             "limit": limit,
-            "records": records
-        }
+            "records": records,
+        },
     }
 
 
+# ============================================================
+# DAILY SUMMARY
+# ============================================================
+
 @router.get("/daily-summary/{date}")
-async def get_daily_summary(date: str) -> Dict[str, Any]:
+async def get_daily_summary(
+    date: str,
+) -> Dict[str, Any]:
     """
-    Get summary of attendance for a specific day.
-    
-    Parameters:
-    - date: Date in ISO format (2024-01-15)
+    Get complete attendance for a specific day.
+
+    IMPORTANT:
+    Every employee is returned.
+
+    If the employee has no attendance record:
+        status = "absent"
+        check_in = None
+        check_out = None
+        hours_worked = "--"
+
+    If the employee has checked in:
+        status = "present"
+
+    If checked out:
+        status = "checked_out"
     """
+
     att_col = attendance_collection()
     emp_col = employees_collection()
-    
-    try:
-        target_date = datetime.fromisoformat(date)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid date format. Use ISO format (YYYY-MM-DD)")
-    
-    day_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
-    day_end = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59)
-    
+
+    # --------------------------------------------------------
+    # Validate date
+    # --------------------------------------------------------
+
+    target_date = parse_date_only(date)
+
+    day_date = target_date.isoformat()
+
+    # --------------------------------------------------------
     # Get all employees
-    all_employees = await emp_col.find({}, {"employee_id": 1, "name": 1, "role": 1, "department": 1}).to_list(None)
-    
-    # Get attendance records for the day
-    day_records = att_col.find({
-        "timestamp": {"$gte": day_start, "$lte": day_end}
-    }).sort("timestamp", 1)
-    
-    # Build employee attendance map
-    employee_attendance = {}
-    async for record in day_records:
+    # --------------------------------------------------------
+
+    all_employees = await emp_col.find(
+        {},
+        {
+            "_id": 1,
+            "employee_id": 1,
+            "name": 1,
+            "employee_name": 1,
+            "role": 1,
+            "department": 1,
+            "shift_start": 1,
+        },
+    ).to_list(None)
+
+    # --------------------------------------------------------
+    # Create attendance map for EVERY employee
+    #
+    # This is the important change.
+    #
+    # Employees without attendance records are automatically
+    # marked absent.
+    # --------------------------------------------------------
+
+    employee_attendance: Dict[str, Dict[str, Any]] = {}
+
+    for employee in all_employees:
+
+        emp_id = employee.get("employee_id")
+
+        if not emp_id:
+            continue
+
+        employee_name = (
+            employee.get("name")
+            or employee.get("employee_name")
+            or "Unknown"
+        )
+
+        department = (
+            employee.get("department")
+            or "Unknown"
+        )
+
+        employee_attendance[emp_id] = {
+            "employee_id": emp_id,
+            "employee_name": employee_name,
+            "name": employee_name,
+            "department": department,
+            "role": employee.get("role"),
+            "date": day_date,
+            "check_in": None,
+            "check_out": None,
+            "hours_worked": "--",
+            "duration_hours": None,
+            "status": "absent",
+        }
+
+    # --------------------------------------------------------
+    # Get attendance records for the selected day
+    # --------------------------------------------------------
+
+    day_records_cursor = (
+        att_col.find(
+            {
+                "date": day_date,
+            }
+        )
+        .sort("check_in", 1)
+    )
+
+    # --------------------------------------------------------
+    # Apply actual attendance records
+    # --------------------------------------------------------
+
+    async for record in day_records_cursor:
+
         emp_id = record.get("employee_id")
+
+        if not emp_id:
+            continue
+
+        # In case attendance exists for an employee that
+        # has somehow been removed from employees collection,
+        # still include them.
         if emp_id not in employee_attendance:
+
             employee_attendance[emp_id] = {
                 "employee_id": emp_id,
-                "employee_name": record.get("employee_name", "Unknown"),
+                "employee_name": (
+                    record.get("employee_name")
+                    or "Unknown"
+                ),
+                "name": (
+                    record.get("employee_name")
+                    or "Unknown"
+                ),
+                "department": (
+                    record.get("department")
+                    or "Unknown"
+                ),
+                "role": None,
+                "date": day_date,
                 "check_in": None,
                 "check_out": None,
-                "status": "absent"
+                "hours_worked": "--",
+                "duration_hours": None,
+                "status": "absent",
             }
-        
-        if record.get("status") == "check-in" and not employee_attendance[emp_id]["check_in"]:
-            employee_attendance[emp_id]["check_in"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
-            employee_attendance[emp_id]["status"] = "present"
-        elif record.get("status") == "check-out":
-            employee_attendance[emp_id]["check_out"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
-    
-    # Get present and absent counts
-    present = len([e for e in employee_attendance.values() if e["status"] == "present"])
-    absent = len(all_employees) - present
-    
-    # Calculate duration for each employee
-    for emp_id, att in employee_attendance.items():
-        if att["check_in"] and att["check_out"]:
-            check_in_dt = datetime.fromisoformat(att["check_in"].replace("Z", "+00:00")) if isinstance(att["check_in"], str) else att["check_in"]
-            check_out_dt = datetime.fromisoformat(att["check_out"].replace("Z", "+00:00")) if isinstance(att["check_out"], str) else att["check_out"]
-            duration = check_out_dt - check_in_dt
-            hours = duration.total_seconds() / 3600
-            att["duration_hours"] = round(hours, 2)
-    
-    # Get late arrivals
-    late_arrivals = []
-    for emp_id, att in employee_attendance.items():
-        if att["check_in"]:
-            emp = next((e for e in all_employees if e.get("employee_id") == emp_id), None)
-            if emp and emp.get("shift_start"):
-                try:
-                    hh, mm = emp["shift_start"].split(":")
-                    shift_time = datetime(target_date.year, target_date.month, target_date.day, int(hh), int(mm))
-                    check_in_dt = datetime.fromisoformat(att["check_in"].replace("Z", "+00:00")) if isinstance(att["check_in"], str) else att["check_in"]
-                    if check_in_dt > shift_time:
-                        minutes_late = int((check_in_dt - shift_time).total_seconds() / 60)
-                        late_arrivals.append({
-                            "employee_id": emp_id,
-                            "employee_name": att["employee_name"],
-                            "shift_start": emp["shift_start"],
-                            "actual_checkin": att["check_in"],
-                            "minutes_late": minutes_late
-                        })
-                except:
-                    pass
-    
+
+        attendance = employee_attendance[emp_id]
+
+        # ----------------------------------------------------
+        # Department
+        # ----------------------------------------------------
+
+        if record.get("department"):
+            attendance["department"] = record[
+                "department"
+            ]
+
+        # ----------------------------------------------------
+        # Employee name
+        # ----------------------------------------------------
+
+        if record.get("employee_name"):
+            attendance["employee_name"] = record[
+                "employee_name"
+            ]
+
+            attendance["name"] = record[
+                "employee_name"
+            ]
+
+        # ----------------------------------------------------
+        # Check-in
+        # ----------------------------------------------------
+
+        check_in_raw = record.get("check_in")
+
+        if check_in_raw:
+
+            check_in_dt = to_zimbabwe_time(
+                check_in_raw
+            )
+
+            attendance["check_in"] = (
+                check_in_dt.isoformat()
+            )
+
+            attendance["_check_in_dt"] = check_in_dt
+
+        # ----------------------------------------------------
+        # Check-out
+        # ----------------------------------------------------
+
+        check_out_raw = record.get("check_out")
+
+        if check_out_raw:
+
+            check_out_dt = to_zimbabwe_time(
+                check_out_raw
+            )
+
+            attendance["check_out"] = (
+                check_out_dt.isoformat()
+            )
+
+            attendance["_check_out_dt"] = check_out_dt
+
+        # ----------------------------------------------------
+        # Status
+        # ----------------------------------------------------
+
+        if check_in_raw:
+
+            if check_out_raw:
+                attendance["status"] = "checked_out"
+            else:
+                attendance["status"] = "present"
+
+    # --------------------------------------------------------
+    # Calculate hours worked
+    # --------------------------------------------------------
+
+    now_zimbabwe = datetime.now(
+        ZIMBABWE_TZ
+    )
+
+    for attendance in employee_attendance.values():
+
+        check_in_dt = attendance.pop(
+            "_check_in_dt",
+            None,
+        )
+
+        check_out_dt = attendance.pop(
+            "_check_out_dt",
+            None,
+        )
+
+        if not check_in_dt:
+            attendance["hours_worked"] = "--"
+            attendance["duration_hours"] = None
+            continue
+
+        # If employee has checked out, use checkout time.
+        #
+        # Otherwise calculate live hours up to now.
+        end_dt = (
+            check_out_dt
+            if check_out_dt
+            else now_zimbabwe
+        )
+
+        duration = end_dt - check_in_dt
+
+        total_seconds = max(
+            0,
+            int(
+                duration.total_seconds()
+            ),
+        )
+
+        hours = total_seconds // 3600
+
+        minutes = (
+            total_seconds % 3600
+        ) // 60
+
+        attendance["hours_worked"] = (
+            f"{hours}h {minutes}m"
+        )
+
+        attendance["duration_hours"] = round(
+            total_seconds / 3600,
+            2,
+        )
+
+    # --------------------------------------------------------
+    # Convert map to list
+    # --------------------------------------------------------
+
+    attendance_list = list(
+        employee_attendance.values()
+    )
+
+    # --------------------------------------------------------
+    # Sort by employee name
+    # --------------------------------------------------------
+
+    attendance_list.sort(
+        key=lambda employee: (
+            employee.get("employee_name")
+            or ""
+        ).lower()
+    )
+
+    # --------------------------------------------------------
+    # Counts
+    # --------------------------------------------------------
+
+    total_employees = len(all_employees)
+
+    present = len(
+        [
+            employee
+            for employee in attendance_list
+            if employee["status"]
+            in [
+                "present",
+                "checked_out",
+            ]
+        ]
+    )
+
+    absent = total_employees - present
+
+    # --------------------------------------------------------
+    # Late arrivals
+    # --------------------------------------------------------
+
+    late_arrivals: List[
+        Dict[str, Any]
+    ] = []
+
+    for attendance in attendance_list:
+
+        check_in_string = attendance.get(
+            "check_in"
+        )
+
+        if not check_in_string:
+            continue
+
+        emp_id = attendance.get(
+            "employee_id"
+        )
+
+        employee = next(
+            (
+                employee
+                for employee in all_employees
+                if employee.get("employee_id")
+                == emp_id
+            ),
+            None,
+        )
+
+        if not employee:
+            continue
+
+        shift_start = employee.get(
+            "shift_start"
+        )
+
+        if not shift_start:
+            continue
+
+        try:
+
+            hh, mm = shift_start.split(":")
+
+            shift_dt = datetime(
+                target_date.year,
+                target_date.month,
+                target_date.day,
+                int(hh),
+                int(mm),
+                tzinfo=ZIMBABWE_TZ,
+            )
+
+            check_in_dt = datetime.fromisoformat(
+                check_in_string
+            )
+
+            if check_in_dt.tzinfo is None:
+                check_in_dt = check_in_dt.replace(
+                    tzinfo=ZIMBABWE_TZ
+                )
+
+            check_in_dt = check_in_dt.astimezone(
+                ZIMBABWE_TZ
+            )
+
+            if check_in_dt > shift_dt:
+
+                minutes_late = int(
+                    (
+                        check_in_dt
+                        - shift_dt
+                    ).total_seconds()
+                    / 60
+                )
+
+                late_arrivals.append(
+                    {
+                        "employee_id": emp_id,
+                        "employee_name": attendance.get(
+                            "employee_name"
+                        ),
+                        "department": attendance.get(
+                            "department"
+                        ),
+                        "shift_start": shift_start,
+                        "actual_checkin": attendance.get(
+                            "check_in"
+                        ),
+                        "minutes_late": minutes_late,
+                    }
+                )
+
+        except (
+            ValueError,
+            TypeError,
+        ):
+            continue
+
+    # --------------------------------------------------------
+    # Response
+    # --------------------------------------------------------
+
     return {
         "status": "success",
         "data": {
-            "date": target_date.date().isoformat(),
+            "date": day_date,
+
             "summary": {
-                "total_employees": len(all_employees),
+                "total_employees": total_employees,
                 "present": present,
                 "absent": absent,
-                "attendance_percentage": round((present / len(all_employees) * 100) if len(all_employees) > 0 else 0, 2),
-                "late_arrivals": len(late_arrivals)
+                "attendance_percentage": round(
+                    (
+                        present
+                        / total_employees
+                        * 100
+                    )
+                    if total_employees > 0
+                    else 0,
+                    2,
+                ),
+                "late_arrivals": len(
+                    late_arrivals
+                ),
             },
-            "attendance": list(employee_attendance.values()),
-            "late_arrivals": late_arrivals
-        }
+
+            "attendance": attendance_list,
+
+            "late_arrivals": late_arrivals,
+        },
     }
 
+
+# ============================================================
+# EMPLOYEE ATTENDANCE HISTORY
+# ============================================================
 
 @router.get("/employee/{employee_id}")
 async def get_employee_attendance_history(
     employee_id: str,
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    limit: int = Query(100, ge=1, le=500),
-    skip: int = Query(0, ge=0)
+    limit: int = Query(
+        100,
+        ge=1,
+        le=500,
+    ),
+    skip: int = Query(
+        0,
+        ge=0,
+    ),
 ) -> Dict[str, Any]:
-    """
-    Get detailed attendance history for a specific employee.
-    """
+
     att_col = attendance_collection()
     emp_col = employees_collection()
-    
-    # Verify employee exists
-    employee = await emp_col.find_one({"employee_id": employee_id})
+
+    # --------------------------------------------------------
+    # Verify employee
+    # --------------------------------------------------------
+
+    employee = await emp_col.find_one(
+        {
+            "employee_id": employee_id
+        }
+    )
+
     if not employee:
-        raise HTTPException(status_code=404, detail="Employee not found")
-    
+        raise HTTPException(
+            status_code=404,
+            detail="Employee not found",
+        )
+
+    # --------------------------------------------------------
     # Build filters
-    filters = {"employee_id": employee_id}
-    
-    if start_date or end_date:
-        date_filter = {}
-        try:
-            if start_date:
-                start = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-                date_filter["$gte"] = start
-            if end_date:
-                end = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-                if "T" not in end_date:
-                    end = end.replace(hour=23, minute=59, second=59)
-                date_filter["$lte"] = end
-            filters["timestamp"] = date_filter
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=f"Invalid date format: {str(e)}")
-    
-    # Get total count
-    total = await att_col.count_documents(filters)
-    
-    # Get records
-    cursor = att_col.find(filters).sort("timestamp", -1).skip(skip).limit(limit)
+    #
+    # Attendance uses local date strings, so use "date"
+    # rather than querying the UTC check_in datetime.
+    # --------------------------------------------------------
+
+    filters = {
+        "employee_id": employee_id
+    }
+
+    if start_date:
+        parse_date_only(start_date)
+
+    if end_date:
+        parse_date_only(end_date)
+
+    if start_date and end_date:
+
+        if start_date > end_date:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "start_date cannot be after "
+                    "end_date"
+                ),
+            )
+
+        if start_date == end_date:
+            filters["date"] = start_date
+        else:
+            filters["date"] = {
+                "$gte": start_date,
+                "$lte": end_date,
+            }
+
+    elif start_date:
+
+        filters["date"] = {
+            "$gte": start_date,
+        }
+
+    elif end_date:
+
+        filters["date"] = {
+            "$lte": end_date,
+        }
+
+    # --------------------------------------------------------
+    # Total
+    # --------------------------------------------------------
+
+    total = await att_col.count_documents(
+        filters
+    )
+
+    # --------------------------------------------------------
+    # Records
+    # --------------------------------------------------------
+
+    cursor = (
+        att_col.find(filters)
+        .sort("date", -1)
+        .skip(skip)
+        .limit(limit)
+    )
+
     records = []
+
     async for record in cursor:
-        record["_id"] = str(record["_id"])
-        record["timestamp"] = record["timestamp"].isoformat() if hasattr(record["timestamp"], "isoformat") else str(record["timestamp"])
+
+        record["_id"] = str(
+            record["_id"]
+        )
+
+        record["check_in"] = (
+            serialize_zimbabwe_time(
+                record.get("check_in")
+            )
+        )
+
+        record["check_out"] = (
+            serialize_zimbabwe_time(
+                record.get("check_out")
+            )
+        )
+
+        # Ensure department is available.
+        record["department"] = (
+            record.get("department")
+            or employee.get("department")
+            or "Unknown"
+        )
+
+        # Ensure employee name is available.
+        record["employee_name"] = (
+            record.get("employee_name")
+            or employee.get("name")
+            or "Unknown"
+        )
+
         records.append(record)
-    
-    # Calculate statistics
+
+    # --------------------------------------------------------
+    # Statistics
+    # --------------------------------------------------------
+
     total_days = 0
     present_days = 0
+
     if start_date and end_date:
-        try:
-            start = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
-            end = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-            total_days = (end - start).days + 1
-            
-            # Count days with at least one check-in
-            days_with_checkin = await att_col.aggregate([
-                {"$match": {
-                    "employee_id": employee_id,
-                    "status": "check-in",
-                    "timestamp": {"$gte": start, "$lte": end}
-                }},
-                {"$group": {
-                    "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$timestamp"}}
-                }},
-                {"$count": "count"}
-            ]).to_list(1)
-            present_days = days_with_checkin[0]["count"] if days_with_checkin else 0
-        except:
-            pass
-    
+
+        start = parse_date_only(
+            start_date
+        )
+
+        end = parse_date_only(
+            end_date
+        )
+
+        total_days = (
+            end - start
+        ).days + 1
+
+        # Find unique attendance dates
+        # for this employee.
+        days_with_checkin = await att_col.distinct(
+            "date",
+            {
+                "employee_id": employee_id,
+                "date": {
+                    "$gte": start_date,
+                    "$lte": end_date,
+                },
+            },
+        )
+
+        present_days = len(
+            days_with_checkin
+        )
+
+    elif start_date:
+
+        # If only start_date is supplied,
+        # calculate from start date to today.
+
+        start = parse_date_only(
+            start_date
+        )
+
+        today = datetime.now(
+            ZIMBABWE_TZ
+        ).date()
+
+        if start <= today:
+
+            total_days = (
+                today - start
+            ).days + 1
+
+            days_with_checkin = (
+                await att_col.distinct(
+                    "date",
+                    {
+                        "employee_id": employee_id,
+                        "date": {
+                            "$gte": start_date,
+                            "$lte": today.isoformat(),
+                        },
+                    },
+                )
+            )
+
+            present_days = len(
+                days_with_checkin
+            )
+
+    elif end_date:
+
+        end = parse_date_only(
+            end_date
+        )
+
+        today = datetime.now(
+            ZIMBABWE_TZ
+        ).date()
+
+        if end >= today:
+
+            total_days = (
+                end - today
+            ).days + 1
+
+            days_with_checkin = (
+                await att_col.distinct(
+                    "date",
+                    {
+                        "employee_id": employee_id,
+                        "date": {
+                            "$gte": today.isoformat(),
+                            "$lte": end_date,
+                        },
+                    },
+                )
+            )
+
+            present_days = len(
+                days_with_checkin
+            )
+
     return {
         "status": "success",
+
         "data": {
+
             "employee": {
-                "employee_id": employee.get("employee_id"),
-                "name": employee.get("name"),
-                "role": employee.get("role"),
-                "department": employee.get("department")
+                "employee_id": employee.get(
+                    "employee_id"
+                ),
+
+                "name": employee.get(
+                    "name"
+                ),
+
+                "role": employee.get(
+                    "role"
+                ),
+
+                "department": employee.get(
+                    "department"
+                ),
             },
+
             "statistics": {
+
                 "total_records": total,
+
                 "total_days_in_period": total_days,
+
                 "days_present": present_days,
-                "days_absent": max(0, total_days - present_days) if total_days > 0 else 0,
-                "attendance_percentage": round((present_days / total_days * 100) if total_days > 0 else 0, 2)
+
+                "days_absent": (
+                    max(
+                        0,
+                        total_days
+                        - present_days,
+                    )
+                    if total_days > 0
+                    else 0
+                ),
+
+                "attendance_percentage": round(
+                    (
+                        present_days
+                        / total_days
+                        * 100
+                    )
+                    if total_days > 0
+                    else 0,
+                    2,
+                ),
             },
+
             "records": records,
+
             "pagination": {
                 "skip": skip,
                 "limit": limit,
-                "total": total
-            }
-        }
+                "total": total,
+            },
+        },
     }
 
+
+# ============================================================
+# MANUAL ATTENDANCE ENTRY
+# ============================================================
 
 @router.post("/manual-entry")
 async def add_manual_attendance_entry(
     employee_id: str = Query(...),
     timestamp_str: str = Query(...),
     status: str = Query(...),
-    notes: Optional[str] = Query(None)
+    notes: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
-    """
-    Manually add an attendance record. Use with caution and ensure proper authorization.
-    """
-    if status not in ["check-in", "check-out"]:
-        raise HTTPException(status_code=400, detail="Status must be 'check-in' or 'check-out'")
-    
+
+    # --------------------------------------------------------
+    # Validate status
+    # --------------------------------------------------------
+
+    if status not in [
+        "present",
+        "checked_out",
+    ]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Status must be "
+                "'present' or 'checked_out'"
+            ),
+        )
+
     emp_col = employees_collection()
-    att_col = attendance_collection()
-    
-    # Verify employee exists
-    employee = await emp_col.find_one({"employee_id": employee_id})
+
+    # --------------------------------------------------------
+    # Verify employee
+    # --------------------------------------------------------
+
+    employee = await emp_col.find_one(
+        {
+            "employee_id": employee_id
+        }
+    )
+
     if not employee:
-        raise HTTPException(status_code=404, detail="Employee not found")
-    
-    try:
-        timestamp = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid timestamp format. Use ISO format")
-    
-    record = {
-        "employee_id": employee_id,
-        "employee_name": employee.get("name", "Unknown"),
-        "timestamp": timestamp,
-        "status": status,
-        "confidence": 1.0,
-        "notes": notes or "Manual entry",
-        "manual_entry": True
-    }
-    
-    result = await att_col.insert_one(record)
-    record["_id"] = str(result.inserted_id)
-    record["timestamp"] = record["timestamp"].isoformat()
-    
+        raise HTTPException(
+            status_code=404,
+            detail="Employee not found",
+        )
+
+    # --------------------------------------------------------
+    # Parse timestamp
+    # --------------------------------------------------------
+
+    timestamp = parse_timestamp(
+        timestamp_str
+    )
+
+    # --------------------------------------------------------
+    # Record attendance
+    # --------------------------------------------------------
+
+    result = await record_attendance_event(
+        employee_id=employee_id,
+
+        employee_name=(
+            employee.get("name")
+            or employee.get("employee_name")
+            or "Unknown"
+        ),
+
+        timestamp=timestamp,
+
+        source="manual",
+
+        notes=notes or "Manual entry",
+
+        action=(
+            "check_in"
+            if status == "present"
+            else "check_out"
+        ),
+
+        write_event_log=False,
+    )
+
+    # --------------------------------------------------------
+    # Response
+    # --------------------------------------------------------
+
     return {
         "status": "success",
-        "message": "Attendance record added manually",
-        "data": record
+
+        "message": (
+            "Attendance record added manually"
+        ),
+
+        "data": {
+
+            "employee_id": employee_id,
+
+            "employee_name": (
+                employee.get("name")
+                or employee.get(
+                    "employee_name"
+                )
+                or "Unknown"
+            ),
+
+            "department": (
+                employee.get("department")
+                or "Unknown"
+            ),
+
+            "date": result.get(
+                "date"
+            ),
+
+            "check_in": result.get(
+                "check_in"
+            ),
+
+            "check_out": result.get(
+                "check_out"
+            ),
+
+            "status": result.get(
+                "status"
+            ),
+
+            "timestamp": result.get(
+                "timestamp"
+            ),
+        },
     }

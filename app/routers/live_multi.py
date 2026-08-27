@@ -1,105 +1,295 @@
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import StreamingResponse
 import cv2
 import torch
 import numpy as np
-from datetime import datetime, timedelta
-from app.db import employees_collection, attendance_collection
-from facenet_pytorch import MTCNN, InceptionResnetV1
+from datetime import datetime
 from pymongo import MongoClient
-from typing import Dict
-import asyncio
+from facenet_pytorch import MTCNN, InceptionResnetV1
+from app.services.attendance_service import (
+    record_attendance_event,
+    AttendanceConflictError,
+)
 
 router = APIRouter(prefix="/live", tags=["live"])
 
-# Initialize face detection and recognition models
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+# Models
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 mtcnn = MTCNN(keep_all=True, device=device)
-facenet = InceptionResnetV1(pretrained='vggface2').eval().to(device)
+facenet = InceptionResnetV1(pretrained="vggface2").eval().to(device)
 
-# Dictionary of all cameras
-CAMERAS = {}   # {"cam_1": "rtsp://...", "cam_2": 0}
+# Camera
+CAMERAS = {"laptop": 0}
 
-# Throttling: prevent duplicate recognition within 30 seconds
-last_recognition: Dict[str, datetime] = {}
+# Settings
+FACE_THRESHOLD = 0.90
+MATCH_THRESHOLD = 1.15
+COOLDOWN = 30
+last_recognition = {}
 
-def get_face_embedding(face_img):
-    """Extract embedding from face image"""
-    face_img = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
-    face_tensor = torch.tensor(face_img).permute(2, 0, 1).float().unsqueeze(0).to(device)
-    face_tensor = (face_tensor - 127.5) / 128.0
-    
+
+def embedding(face):
+    face = cv2.cvtColor(face, cv2.COLOR_BGR2RGB)
+    tensor = torch.tensor(face).permute(2, 0, 1).float()
+    tensor = tensor.unsqueeze(0).to(device)
+    tensor = (tensor - 127.5) / 128.0
+
     with torch.no_grad():
-        embedding = facenet(face_tensor).cpu().numpy()[0]
-    
-    # L2 normalize
-    embedding = embedding / np.linalg.norm(embedding)
-    return embedding
+        emb = facenet(tensor).cpu().numpy()[0]
 
-def find_best_match(query_emb, threshold=1.15):
-    """Find best matching employee using L2 distance"""
-    best_distance = float('inf')
-    best_emp = None
-    
-    # Use sync client for this function
-    client = MongoClient('mongodb://localhost:27017')
-    db = client['face_attendance']
-    employees = db['employees']
-    
-    for employee in employees.find({}):
-        if 'embedding' not in employee:
-            continue
-            
-        stored_emb = np.array(employee['embedding'])
-        distance = np.linalg.norm(query_emb - stored_emb)
-        
-        if distance < best_distance:
-            best_distance = distance
-            best_emp = employee
-    
-    client.close()
-    
-    if best_distance > threshold:
+    return emb / np.linalg.norm(emb)
+
+
+def find_match(query):
+    client = MongoClient("mongodb://localhost:27017")
+    employees = client["face_attendance"]["employees"]
+
+    best = None
+    best_distance = float("inf")
+
+    try:
+        for employee in employees.find({}):
+            stored = employee.get("embedding")
+
+            if stored is None:
+                continue
+
+            stored = np.asarray(stored, dtype=np.float32)
+
+            if stored.shape != query.shape:
+                continue
+
+            distance = np.linalg.norm(query - stored)
+
+            if distance < best_distance:
+                best_distance = distance
+                best = employee
+
+        if best_distance <= MATCH_THRESHOLD:
+            return best, best_distance
+
         return None, best_distance
-    
-    return best_emp, best_distance
+
+    finally:
+        client.close()
 
 
-# -------------------------------------------
-# SYSTEM ENDPOINTS
-# -------------------------------------------
+def draw_text(frame, text, x, y, color):
+    cv2.rectangle(
+        frame,
+        (x, y - 30),
+        (x + len(text) * 11 + 15, y),
+        color,
+        -1,
+    )
+
+    cv2.putText(
+        frame,
+        text,
+        (x + 7, y - 8),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+
+
+def process_frame(frame, camera_id):
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    boxes, probabilities = mtcnn.detect(rgb)
+
+    face_count = 0
+
+    if boxes is not None:
+        for box, probability in zip(boxes, probabilities):
+
+            if probability is None or probability < FACE_THRESHOLD:
+                continue
+
+            face_count += 1
+
+            x1, y1, x2, y2 = map(int, box)
+
+            h, w = frame.shape[:2]
+
+            x1 = max(0, x1 - 20)
+            y1 = max(0, y1 - 20)
+            x2 = min(w, x2 + 20)
+            y2 = min(h, y2 + 20)
+
+            face = frame[y1:y2, x1:x2]
+
+            if face.size == 0:
+                continue
+
+            try:
+                face = cv2.resize(face, (160, 160))
+                emb = embedding(face)
+                employee, distance = find_match(emb)
+            except Exception as e:
+                print("Recognition error:", e)
+                employee = None
+                distance = 0
+
+            if employee:
+                name = employee.get("name", "Unknown")
+                employee_id = employee.get("employee_id", "N/A")
+
+                color = (0, 220, 80)
+
+                cv2.rectangle(
+                    frame,
+                    (x1, y1),
+                    (x2, y2),
+                    color,
+                    3,
+                )
+
+                draw_text(
+                    frame,
+                    f"{name} | ID: {employee_id}",
+                    x1,
+                    y1,
+                    (0, 130, 60),
+                )
+
+                cv2.putText(
+                    frame,
+                    f"Match: {distance:.2f}",
+                    (x1, y2 + 25),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    color,
+                    2,
+                )
+
+                # Attendance
+                now = datetime.utcnow()
+                last = last_recognition.get(employee_id)
+
+                if not last or (now - last).total_seconds() >= COOLDOWN:
+                    try:
+                        record_attendance_event(
+                            employee_id,
+                            name,
+                            timestamp=now,
+                            source=f"live:{camera_id}",
+                            notes=f"camera={camera_id}",
+                            write_event_log=True,
+                        )
+
+                        last_recognition[employee_id] = now
+
+                    except AttendanceConflictError:
+                        last_recognition[employee_id] = now
+
+                    except Exception as e:
+                        print("Attendance error:", e)
+
+            else:
+                cv2.rectangle(
+                    frame,
+                    (x1, y1),
+                    (x2, y2),
+                    (0, 165, 255),
+                    3,
+                )
+
+                draw_text(
+                    frame,
+                    "UNKNOWN",
+                    x1,
+                    y1,
+                    (0, 100, 180),
+                )
+
+    # Top bar
+    cv2.rectangle(
+        frame,
+        (0, 0),
+        (frame.shape[1], 55),
+        (15, 20, 30),
+        -1,
+    )
+
+    cv2.putText(
+        frame,
+        "● LIVE",
+        (20, 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 0, 255),
+        2,
+    )
+
+    cv2.putText(
+        frame,
+        f"Camera: {camera_id}",
+        (130, 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (255, 255, 255),
+        2,
+    )
+
+    cv2.putText(
+        frame,
+        f"Faces: {face_count}",
+        (frame.shape[1] - 130, 36),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (100, 220, 255),
+        2,
+    )
+
+    return frame
+
+
+def generate_frames(camera_id):
+    cap = cv2.VideoCapture(CAMERAS[camera_id])
+
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    if not cap.isOpened():
+        return
+
+    try:
+        while True:
+            success, frame = cap.read()
+
+            if not success:
+                break
+
+            frame = process_frame(frame, camera_id)
+
+            success, buffer = cv2.imencode(
+                ".jpg",
+                frame,
+                [cv2.IMWRITE_JPEG_QUALITY, 85],
+            )
+
+            if not success:
+                continue
+
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n"
+                + buffer.tobytes()
+                + b"\r\n"
+            )
+
+    finally:
+        cap.release()
+
 
 @router.get("/status")
 async def status():
-    return {"system": "ready", "cameras_loaded": list(CAMERAS.keys())}
-
-
-@router.post("/add")
-async def add_camera(camera_id: str, camera_source: str):
-    """
-    camera_source examples:
-    - "0" for laptop camera
-    - "1" for USB webcam
-    - "rtsp://IP:554/stream" for CCTV
-    - "http://192.168.0.10:8080/video"
-    """
-    if camera_id in CAMERAS:
-        raise HTTPException(400, "Camera ID already exists.")
-
-    # convert numeric cameras
-    if camera_source.isnumeric():
-        camera_source = int(camera_source)
-
-    CAMERAS[camera_id] = camera_source
-    return {"added": camera_id, "source": camera_source}
-
-
-@router.delete("/remove/{camera_id}")
-async def remove_camera(camera_id: str):
-    if camera_id not in CAMERAS:
-        raise HTTPException(404, "Camera not found.")
-    del CAMERAS[camera_id]
-    return {"removed": camera_id}
+    return {
+        "system": "ready",
+        "cameras_loaded": list(CAMERAS.keys()),
+        "recognition": "enabled",
+    }
 
 
 @router.get("/list")
@@ -107,110 +297,17 @@ async def list_cameras():
     return {"cameras": CAMERAS}
 
 
-# -------------------------------------------
-# MULTI-CAMERA RECOGNITION
-# -------------------------------------------
+@router.get("/stream/{camera_id}")
+async def stream_camera(camera_id: str):
 
-@router.get("/recognize/{camera_id}")
-async def recognize_from_camera(camera_id: str):
-    """Recognize faces from a specific camera"""
     if camera_id not in CAMERAS:
-        raise HTTPException(404, "Camera does not exist.")
+        raise HTTPException(404, "Camera does not exist")
 
-    cap = cv2.VideoCapture(CAMERAS[camera_id])
-    ok, frame = cap.read()
-    cap.release()
-
-    if not ok:
-        raise HTTPException(500, "Camera stream error.")
-
-    # Detect faces using MTCNN
-    boxes, probs = mtcnn.detect(frame)
-    
-    if boxes is None:
-        return {"camera": camera_id, "recognized": []}
-
-    recognized = []
-    now = datetime.utcnow()
-
-    for box, prob in zip(boxes, probs):
-        if prob < 0.9:  # Skip low confidence detections
-            continue
-            
-        x1, y1, x2, y2 = [int(b) for b in box]
-        
-        # Add padding
-        h, w = frame.shape[:2]
-        x1 = max(0, x1 - 20)
-        y1 = max(0, y1 - 20)
-        x2 = min(w, x2 + 20)
-        y2 = min(h, y2 + 20)
-        
-        face = frame[y1:y2, x1:x2]
-        
-        if face.size == 0:
-            continue
-
-        # Resize face for FaceNet
-        face_resized = cv2.resize(face, (160, 160))
-        embedding = get_face_embedding(face_resized)
-        
-        # Find matching employee
-        # Use a threshold between 1.1 and 1.2 for live camera recognition
-        threshold = 1.15  # Default value
-        # Optionally, allow dynamic threshold via query param (if using FastAPI endpoint)
-        # For now, set to 1.1, but you can adjust as needed
-        employee, distance = find_best_match(embedding, threshold=threshold)
-        
-        if employee:
-            emp_id = employee['employee_id']
-            
-            # Check throttling
-            if emp_id in last_recognition:
-                time_diff = (now - last_recognition[emp_id]).total_seconds()
-                if time_diff < 30:
-                    continue  # Skip, recognized too recently
-            
-            # Update last recognition time
-            last_recognition[emp_id] = now
-            
-            # Determine check-in/check-out status
-            # Use sync client for database operations
-            client = MongoClient('mongodb://localhost:27017')
-            db = client['face_attendance']
-            attendance_col = db['attendance']
-            
-            last_record = attendance_col.find_one(
-                {"employee_id": emp_id},
-                sort=[("timestamp", -1)]
-            )
-            
-            if not last_record or last_record.get("status") == "check-out":
-                status = "check-in"
-            else:
-                status = "check-out"
-            
-            # Log attendance
-            attendance_col.insert_one({
-                "employee_id": emp_id,
-                "employee_name": employee.get("name"),
-                "department": employee.get("department"),
-                "timestamp": now,
-                "camera_id": camera_id,
-                "status": status,
-                "confidence_distance": float(distance)
-            })
-            
-            client.close()
-            
-            recognized.append({
-                "employee_id": emp_id,
-                "name": employee.get("name"),
-                "department": employee.get("department"),
-                "status": status,
-                "camera": camera_id,
-                "distance": float(distance),
-                "timestamp": now.isoformat()
-            })
-
-    return {"camera": camera_id, "recognized": recognized, "total_faces": len(boxes)}
+    return StreamingResponse(
+        generate_frames(camera_id),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
